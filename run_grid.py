@@ -1,42 +1,23 @@
-"""
-Who Pays for Parsimony? Quantization disparity in multilingual ASR.
-Experiment grid runner (resumable). One JSONL line per utterance.
-
-Usage
------
-# 0) cache fixed FLEURS subsets (once, needs internet)
-python run_grid.py prepare --max_utts 300
-
-# 1) CTranslate2 / faster-whisper grid (fast; deployment format)
-python run_grid.py run --backend ct2 --models tiny,base,small,medium,large-v3 \
-    --quants float16,int8_float16,int8
-
-# 2) HF + bitsandbytes grid (4-bit, and encoder/decoder-only ablation)
-python run_grid.py run --backend hf --models small,medium,large-v3 \
-    --quants fp16,int8,nf4,nf4_enc,nf4_dec
-
-Smoke test first:  add  --max_utts 10 --out results_smoke
-"""
+"""Run the Whisper compression grid on FLEURS. See README for usage."""
 import argparse, json, os, pickle, random, time
 from pathlib import Path
 
 import numpy as np
 
-# FLEURS config -> Whisper language code. All are Whisper-supported.
+# FLEURS config -> Whisper language code
 LANGS = {
-    "en_us": "en", "fr_fr": "fr",                      # high-resource controls
+    "en_us": "en", "fr_fr": "fr",
     "af_za": "af", "sw_ke": "sw", "ha_ng": "ha", "yo_ng": "yo",
     "so_so": "so", "sn_zw": "sn", "am_et": "am", "ln_cd": "ln",
 }
-# Approximate parameter counts (Whisper paper)
+# approx. params, from the Whisper paper
 PARAMS = {"tiny": 39e6, "base": 74e6, "small": 244e6, "medium": 769e6, "large-v3": 1550e6}
 CT2_BITS = {"float16": 16, "int8_float16": 8, "int8": 8, "float32": 32}
 SR = 16000
 
 
-# ---------------------------------------------------------------- data
 def prepare(args):
-    from datasets import load_dataset  # pin datasets<4.0 (FLEURS uses a loading script)
+    from datasets import load_dataset  # needs datasets<4.0 for fleurs
     Path(args.data).mkdir(parents=True, exist_ok=True)
     for cfg in args.langs.split(","):
         out = Path(args.data) / f"{cfg}.pkl"
@@ -64,7 +45,6 @@ def load_lang(data_dir, cfg, max_utts):
         return pickle.load(f)[:max_utts]
 
 
-# ---------------------------------------------------------------- backends
 class CT2:
     def __init__(self, model, quant, device, beam):
         from faster_whisper import WhisperModel
@@ -89,14 +69,13 @@ class HF:
         name = f"openai/whisper-{model}"
         self.proc = WhisperProcessor.from_pretrained(name)
         kw = {"torch_dtype": torch.float16}
-        # NB: skip names are substring-matched against full module paths.
-        # Use "model.encoder"/"model.decoder", NOT "encoder" (would also match decoder.*.encoder_attn).
+        # bnb matches skip names as substrings, so "encoder" alone would also catch decoder encoder_attn
         if quant == "int8":
             kw["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True, llm_int8_skip_modules=["proj_out"])
         elif quant.startswith("nf4"):
             skip = ["proj_out"]
-            if quant == "nf4_enc": skip.append("model.decoder")   # quantize encoder only
-            if quant == "nf4_dec": skip.append("model.encoder")   # quantize decoder only
+            if quant == "nf4_enc": skip.append("model.decoder")
+            if quant == "nf4_dec": skip.append("model.encoder")
             kw["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True, bnb_4bit_quant_type="nf4",
                 bnb_4bit_compute_dtype=torch.float16, llm_int8_skip_modules=skip)
@@ -109,15 +88,14 @@ class HF:
             self.m.to(device)
         self.torch, self.device, self.beam, self.batch = torch, device, beam, batch
         sparsity = 0.0
-        if quant.startswith("prune"):  # e.g. prune50 = 50% unstructured magnitude pruning
+        if quant.startswith("prune"):  # prune50 -> 50% sparsity
             sparsity = int(quant[5:]) / 100
             self._prune(sparsity)
         self.meta = {"weight_mb": self.m.get_memory_footprint() / 1e6, "sparsity": sparsity,
                      "quantized_linear": self._count_quantized()}
 
     def _prune(self, s):
-        """Per-layer unstructured magnitude pruning of every Linear in encoder+decoder (not proj_out).
-        Weights stay dense in memory: this probes redundancy, not real memory savings."""
+        # layer-wise magnitude pruning; weights stay dense so memory doesn't change
         torch = self.torch
         n_layers = 0
         with torch.no_grad():
@@ -158,7 +136,6 @@ class HF:
         return outs
 
 
-# ---------------------------------------------------------------- runner
 def run(args):
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     langs = args.langs.split(",")
@@ -182,7 +159,7 @@ def run(args):
                     asr = CT2(model, quant, args.device, args.beam)
                 else:
                     asr = HF(model, quant, args.device, args.beam, args.batch)
-            except Exception as e:  # e.g. unsupported compute type on this GPU
+            except Exception as e:  # some compute types aren't supported on every GPU
                 print("LOAD FAILED", tag, repr(e)); continue
             meta_f = out / f"{tag}__meta.json"
             meta = json.load(open(meta_f)) if meta_f.exists() else {"backend": args.backend, "model": model,

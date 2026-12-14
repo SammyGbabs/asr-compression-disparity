@@ -1,14 +1,4 @@
-"""
-Analysis for the quantization-disparity grid.
-python analyze.py --res results --out analysis
-
-Outputs
-  summary.csv      per (backend, model, quant, lang): N, WER, CER, CER_nodiac, halluc, empty, weight_mb, RTF
-  deltas.csv       per config vs its full-precision baseline: dWER, dCER (+95% paired-bootstrap CI), relative dCER
-  fig_heatmap_*.png  dCER by language x quant, per model
-  fig_pareto.png     CER vs weight memory, one panel per language (the "compress big vs train small" question)
-  fig_hours.png      relative degradation vs Whisper training hours (fill HOURS below from the Whisper paper)
-"""
+"""Tables and figures for the compression grid. See README for outputs."""
 import argparse, glob, json, os, re, unicodedata
 from collections import defaultdict
 
@@ -17,13 +7,13 @@ import pandas as pd
 from rapidfuzz.distance import Levenshtein
 
 BASELINE = {"ct2": "float16", "hf": "fp16"}
-# Whisper training hours per language: copy from Radford et al. (2022), Appendix E. Leave None if unsure.
+# training hours per language, Radford et al. 2022 appendix E
 HOURS = {"en_us": None, "fr_fr": None, "af_za": None, "sw_ke": None, "ha_ng": None,
          "yo_ng": None, "so_so": None, "sn_zw": None, "am_et": None, "ln_cd": None}
 
 try:
     from transformers.models.whisper.english_normalizer import BasicTextNormalizer
-    _norm = BasicTextNormalizer()  # keeps diacritics by default (matters for Yoruba tone marks)
+    _norm = BasicTextNormalizer()  # keeps diacritics
 except Exception:
     _norm = None
 
@@ -41,7 +31,6 @@ def strip_diac(s):
 
 
 def looped(words, n=3, k=4):
-    """True if any n-gram repeats >= k times (Whisper-style repetition loop)."""
     if len(words) < n * k:
         return False
     c = defaultdict(int)
@@ -82,7 +71,7 @@ def load(res):
 
 
 def boot_delta(a, b, num, den, B=1000, seed=0):
-    """Paired bootstrap CI for corpus-level rate(b) - rate(a); a, b aligned by utterance."""
+    # paired bootstrap over utterances
     rng = np.random.default_rng(seed)
     n = len(a); idx = rng.integers(0, n, size=(B, n))
     ra = a[num].values[idx].sum(1) / a[den].values[idx].sum(1)
@@ -108,7 +97,7 @@ def main(a):
     S["rtf"] = [meta.get((b, m, q), {}).get("rtf", {}).get(l, np.nan) for b, m, q, l in zip(S.backend, S.model, S.quant, S.lang)]
     S.drop(columns=["we", "wn", "ce", "cn", "cde", "cdn"]).round(3).to_csv(f"{a.out}/summary.csv", index=False)
 
-    # deltas vs full-precision baseline of the same model, same utterances
+    # compare each config to the fp16 run of the same model on the same clips
     D = []
     for (b, m, q, l), grp in g:
         base_q = BASELINE[b]
@@ -135,7 +124,6 @@ def main(a):
 
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    # heatmaps
     for (b, m), grp in D.groupby(["backend", "model"]) if not D.empty else []:
         P = grp.pivot(index="lang", columns="quant", values="dCER")
         fig, ax = plt.subplots(figsize=(1.2 + 1.1 * P.shape[1], 0.5 + 0.4 * P.shape[0]))
@@ -148,7 +136,6 @@ def main(a):
                     ax.text(j, i, f"{P.values[i, j]:+.1f}", ha="center", va="center", fontsize=8)
         fig.colorbar(im, label="ΔCER (pts) vs full precision"); ax.set_title(f"{b} whisper-{m}")
         fig.tight_layout(); fig.savefig(f"{a.out}/fig_heatmap_{b}_{m}.png", dpi=200); plt.close(fig)
-    # pareto: CER vs memory per language
     langs = sorted(S.lang.unique()); nc = min(5, len(langs)); nr = int(np.ceil(len(langs) / nc))
     fig, axes = plt.subplots(nr, nc, figsize=(3.2 * nc, 2.8 * nr), squeeze=False)
     for ax, l in zip(axes.flat, langs):
@@ -162,7 +149,7 @@ def main(a):
     for ax in list(axes.flat)[len(langs):]:
         ax.axis("off")
     fig.tight_layout(); fig.savefig(f"{a.out}/fig_pareto.png", dpi=200); plt.close(fig)
-    # pruning: CER vs sparsity per language, and each language's breaking point
+    # pruning curves + breaking points
     P = S[(S.backend == "hf") & (S.quant.str.startswith("prune") | (S.quant == "fp16"))].copy()
     if P.quant.str.startswith("prune").any():
         P["sparsity"] = P.quant.map(lambda q: 0 if q == "fp16" else int(q[5:]))
@@ -183,7 +170,6 @@ def main(a):
             fig.savefig(f"{a.out}/fig_sparsity_{m}.png", dpi=200); plt.close(fig)
         pd.DataFrame(rows).to_csv(f"{a.out}/breaking_points.csv", index=False)
         print("\nBreaking points (first sparsity with CER > dense x (1 + break_rel%)):\n", pd.DataFrame(rows).to_string(index=False))
-    # degradation vs training hours
     if not D.empty and D.hours.notna().any():
         fig, ax = plt.subplots(figsize=(4.5, 3.5))
         for (b, m, q), s in D[D.hours.notna()].groupby(["backend", "model", "quant"]):
@@ -196,5 +182,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--res", default="results")
     p.add_argument("--out", default="analysis")
-    p.add_argument("--break_rel", type=float, default=25, help="relative CER rise (%%) that counts as 'broken'")
+    p.add_argument("--break_rel", type=float, default=25, help="relative CER increase (%%) treated as broken")
     main(p.parse_args())
