@@ -26,7 +26,8 @@ Decoding is identical across all runs (greedy, temperature 0, forced language, n
 ```
 run_grid.py          prepare data and run the experiment grid (resumable)
 analyze.py           tables, confidence intervals and figures
-kaggle_runner.ipynb  end-to-end runner for Kaggle (GPU T4 x2)
+kaggle_runner.ipynb  CTranslate2 grid on Kaggle (GPU T4 x2)
+colab_runner.ipynb   bitsandbytes grid and pruning sweep on Colab
 requirements.txt
 ```
 
