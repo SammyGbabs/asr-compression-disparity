@@ -93,6 +93,7 @@ class HF:
             self._prune(sparsity)
         self.meta = {"weight_mb": self.m.get_memory_footprint() / 1e6, "sparsity": sparsity,
                      "quantized_linear": self._count_quantized()}
+        print("quantized Linear layers:", self.meta["quantized_linear"])
 
     def _prune(self, s):
         # layer-wise magnitude pruning; weights stay dense so memory doesn't change
@@ -109,7 +110,6 @@ class HF:
                     w.mul_((w.abs().float() > thr).to(w.dtype))
                     n_layers += 1
         print(f"pruned {n_layers} Linear layers to {s:.0%} sparsity")
-        print("quantized Linear layers:", self.meta["quantized_linear"])
 
     def _count_quantized(self):
         try:
